@@ -8,6 +8,7 @@ import sys
 import tkinter as tk
 import re
 import hashlib
+import threading
 from datetime import datetime
 from docx2pdf import convert
 from tkinter import messagebox, simpledialog, Toplevel, filedialog
@@ -2520,130 +2521,154 @@ class AppControl(ctk.CTk):
         self._lbl_hora.pack(side="right", padx=14)
 
     def _status_tick(self):
-        try:
-            conn = get_db_connection(); c = conn.cursor()
-            cond_c, params_c = casino_filter(getattr(self, '_casino_actual_id', 0))
-
-            c.execute(f"SELECT COUNT(*) FROM fuera_servicio WHERE estado='Activo'{cond_c}", params_c)
-            fs = c.fetchone()[0]
+        def _fetch():
+            result = {}
             try:
-                c.execute(f"SELECT COUNT(*) FROM maquinas_taller WHERE estado='Activo'{cond_c}", params_c)
-                taller = c.fetchone()[0]
-            except Exception:
+                conn = get_db_connection(); c = conn.cursor()
+                cond_c, params_c = casino_filter(getattr(self, '_casino_actual_id', 0))
+                c.execute(f"SELECT COUNT(*) FROM fuera_servicio WHERE estado='Activo'{cond_c}", params_c)
+                result['fs'] = c.fetchone()[0]
                 try:
-                    c.execute(f"SELECT COUNT(*) FROM taller WHERE estado='En taller'{cond_c}", params_c)
-                    taller = c.fetchone()[0]
-                except Exception:
-                    taller = 0
-            hoy = datetime.now().strftime("%d/%m/%Y")
-            ph = "%s" if _USAR_POSTGRES else "?"
-            c.execute(f"SELECT COUNT(*) FROM informes WHERE fecha={ph}{cond_c}", [hoy] + params_c)
-            inf = c.fetchone()[0]
-            c.execute(f"SELECT COUNT(*) FROM seguimientos WHERE estado='activo'{cond_c}", params_c)
-            seg = c.fetchone()[0]
-            try:
-                if _USAR_POSTGRES:
-                    c.execute(f"""SELECT COUNT(*) FROM seguimientos
-                                 WHERE estado='activo'
-                                 AND fecha_iso != ''
-                                 AND fecha_iso IS NOT NULL
-                                 AND (CURRENT_DATE - fecha_iso::DATE) >= 3{cond_c}""", params_c)
-                else:
-                    c.execute(f"""SELECT COUNT(*) FROM seguimientos
-                                 WHERE estado='activo'
-                                 AND julianday('now') - julianday(fecha_iso) >= 3{cond_c}""", params_c)
-                seg_urgentes = c.fetchone()[0]
-            except Exception:
-                seg_urgentes = 0
-            conn.close()
-            total = len(self.lista_uids_maestro)
-            en_srv = max(0, total - fs - taller)
-            t = datetime.now().hour * 60 + datetime.now().minute
-            turno, tc = (("Mañana","#f1c40f") if 360<=t<840
-                         else ("Tarde","#f97316") if 840<=t<1320
-                         else ("Noche","#3b82f6"))
-
-            # ── Detección de cambio de turno ──────────────────────────
-            turno_anterior = getattr(self, "_turno_ultimo", None)
-            self._turno_ultimo = turno
-            if turno_anterior is not None and turno != turno_anterior and seg > 0:
-                # Cambió el turno Y hay seguimientos activos → mostrar alerta
-                self._notificar_cambio_turno(turno, seg, seg_urgentes)
-
-            self._lbl_turno.configure(text=f"⏱ {turno}", text_color=tc)
-            self._lbl_fs.configure(text=f"🚨 FS: {fs}",
-                text_color="#ff4444" if fs>0 else "#6bff9e")
-            self._lbl_taller.configure(text=f"🔧 Taller: {taller}",
-                text_color="#e67e22" if taller>0 else "#888888")
-            self._lbl_inf.configure(text=f"📋 Hoy: {inf}")
-            self._lbl_srv.configure(
-                text=f"🟢 En Servicio: {en_srv}" if total>0 else "🟢 En Servicio: —")
-            if seg_urgentes > 0:
-                self._lbl_seg.configure(
-                    text=f"🔴 Seguimiento: {seg} ({seg_urgentes} urgentes)",
-                    text_color="#e74c3c")
-            elif seg > 0:
-                self._lbl_seg.configure(
-                    text=f"🔔 Seguimiento: {seg}",
-                    text_color="#f39c12")
-            else:
-                self._lbl_seg.configure(
-                    text="🔔 Seguimiento: —",
-                    text_color="#888")
-
-            # Pedidos — solo para admin/supervisor
-            if self.rol_actual in ("admin", "supervisor") and hasattr(self, "_lbl_ped"):
-                try:
-                    conn2 = get_db_connection(); c2 = conn2.cursor()
-                    c2.execute("""SELECT COUNT(*) FROM pedidos_repuestos
-                                  WHERE estado NOT IN ('Instalado','Rechazado')""")
-                    n_ped = c2.fetchone()[0]
-                    c2.execute("""SELECT COUNT(*) FROM pedidos_repuestos
-                                  WHERE estado='Enviado a Victoria'""")
-                    n_victoria = c2.fetchone()[0]
-                    conn2.close()
+                    c.execute(f"SELECT COUNT(*) FROM maquinas_taller WHERE estado='Activo'{cond_c}", params_c)
+                    result['taller'] = c.fetchone()[0]
                 except Exception:
                     try:
+                        c.execute(f"SELECT COUNT(*) FROM taller WHERE estado='En taller'{cond_c}", params_c)
+                        result['taller'] = c.fetchone()[0]
+                    except Exception:
+                        result['taller'] = 0
+                hoy = datetime.now().strftime("%d/%m/%Y")
+                ph = "%s" if _USAR_POSTGRES else "?"
+                c.execute(f"SELECT COUNT(*) FROM informes WHERE fecha={ph}{cond_c}", [hoy] + params_c)
+                result['inf'] = c.fetchone()[0]
+                c.execute(f"SELECT COUNT(*) FROM seguimientos WHERE estado='activo'{cond_c}", params_c)
+                result['seg'] = c.fetchone()[0]
+                try:
+                    if _USAR_POSTGRES:
+                        c.execute(f"""SELECT COUNT(*) FROM seguimientos
+                                     WHERE estado='activo'
+                                     AND fecha_iso != ''
+                                     AND fecha_iso IS NOT NULL
+                                     AND (CURRENT_DATE - fecha_iso::DATE) >= 3{cond_c}""", params_c)
+                    else:
+                        c.execute(f"""SELECT COUNT(*) FROM seguimientos
+                                     WHERE estado='activo'
+                                     AND julianday('now') - julianday(fecha_iso) >= 3{cond_c}""", params_c)
+                    result['seg_urgentes'] = c.fetchone()[0]
+                except Exception:
+                    result['seg_urgentes'] = 0
+                conn.close()
+
+                if self.rol_actual in ("admin", "supervisor"):
+                    try:
                         conn2 = get_db_connection(); c2 = conn2.cursor()
-                        c2.execute("""SELECT COUNT(*) FROM pedidos
-                                      WHERE estado NOT IN ('Instalado','Rechazado')""")
-                        n_ped = c2.fetchone()[0]
-                        c2.execute("""SELECT COUNT(*) FROM pedidos
-                                      WHERE estado='Enviado a Victoria'""")
-                        n_victoria = c2.fetchone()[0]
+                        c2.execute("SELECT COUNT(*) FROM pedidos_repuestos WHERE estado NOT IN ('Instalado','Rechazado')")
+                        result['n_ped'] = c2.fetchone()[0]
+                        c2.execute("SELECT COUNT(*) FROM pedidos_repuestos WHERE estado='Enviado a Victoria'")
+                        result['n_victoria'] = c2.fetchone()[0]
                         conn2.close()
                     except Exception:
-                        n_ped = 0; n_victoria = 0
-                if n_victoria > 0:
-                    self._lbl_ped.configure(
-                        text=f"🛒 Pedidos: {n_ped} ({n_victoria} en Victoria)",
+                        try:
+                            conn2 = get_db_connection(); c2 = conn2.cursor()
+                            c2.execute("SELECT COUNT(*) FROM pedidos WHERE estado NOT IN ('Instalado','Rechazado')")
+                            result['n_ped'] = c2.fetchone()[0]
+                            c2.execute("SELECT COUNT(*) FROM pedidos WHERE estado='Enviado a Victoria'")
+                            result['n_victoria'] = c2.fetchone()[0]
+                            conn2.close()
+                        except Exception:
+                            result['n_ped'] = 0; result['n_victoria'] = 0
+
+                try:
+                    conn3 = get_db_connection(); c3 = conn3.cursor()
+                    c3.execute("SELECT COUNT(*) FROM tareas_programadas WHERE estado='Pendiente'")
+                    result['n_pend'] = c3.fetchone()[0]
+                    c3.execute("SELECT COUNT(*) FROM tareas_programadas WHERE estado='En curso'")
+                    result['n_curso'] = c3.fetchone()[0]
+                    conn3.close()
+                except Exception:
+                    result['n_pend'] = 0; result['n_curso'] = 0
+            except Exception as e:
+                log_error("_status_tick_fetch", e)
+            return result
+
+        def _apply(result):
+            try:
+                fs = result.get('fs', 0)
+                taller = result.get('taller', 0)
+                inf = result.get('inf', 0)
+                seg = result.get('seg', 0)
+                seg_urgentes = result.get('seg_urgentes', 0)
+                total = len(self.lista_uids_maestro)
+                en_srv = max(0, total - fs - taller)
+                t = datetime.now().hour * 60 + datetime.now().minute
+                turno, tc = (("Mañana","#f1c40f") if 360<=t<840
+                             else ("Tarde","#f97316") if 840<=t<1320
+                             else ("Noche","#3b82f6"))
+
+                turno_anterior = getattr(self, "_turno_ultimo", None)
+                self._turno_ultimo = turno
+                if turno_anterior is not None and turno != turno_anterior and seg > 0:
+                    self._notificar_cambio_turno(turno, seg, seg_urgentes)
+
+                self._lbl_turno.configure(text=f"⏱ {turno}", text_color=tc)
+                self._lbl_fs.configure(text=f"🚨 FS: {fs}",
+                    text_color="#ff4444" if fs>0 else "#6bff9e")
+                self._lbl_taller.configure(text=f"🔧 Taller: {taller}",
+                    text_color="#e67e22" if taller>0 else "#888888")
+                self._lbl_inf.configure(text=f"📋 Hoy: {inf}")
+                self._lbl_srv.configure(
+                    text=f"🟢 En Servicio: {en_srv}" if total>0 else "🟢 En Servicio: —")
+                if seg_urgentes > 0:
+                    self._lbl_seg.configure(
+                        text=f"🔴 Seguimiento: {seg} ({seg_urgentes} urgentes)",
+                        text_color="#e74c3c")
+                elif seg > 0:
+                    self._lbl_seg.configure(
+                        text=f"🔔 Seguimiento: {seg}",
                         text_color="#f39c12")
-                elif n_ped > 0:
-                    self._lbl_ped.configure(
-                        text=f"🛒 Pedidos: {n_ped}",
-                        text_color=self.C_GOLD)
                 else:
-                    self._lbl_ped.configure(
-                        text="🛒 Pedidos: —",
+                    self._lbl_seg.configure(
+                        text="🔔 Seguimiento: —",
                         text_color="#888")
-            # Tareas programadas
-            if hasattr(self, "_lbl_tar"):
-                conn3 = get_db_connection(); c3 = conn3.cursor()
-                c3.execute("SELECT COUNT(*) FROM tareas_programadas WHERE estado='Pendiente'")
-                n_pend = c3.fetchone()[0]
-                c3.execute("SELECT COUNT(*) FROM tareas_programadas WHERE estado='En curso'")
-                n_curso = c3.fetchone()[0]; conn3.close()
-                if n_pend > 0:
-                    self._lbl_tar.configure(text=f"📌 {n_pend} pend. | {n_curso} en curso", text_color="#f1c40f")
-                elif n_curso > 0:
-                    self._lbl_tar.configure(text=f"📌 {n_curso} en curso", text_color="#3498db")
-                else:
-                    self._lbl_tar.configure(text="📌 Tareas: —", text_color="#888")
-            self._lbl_hora.configure(
-                text=datetime.now().strftime("%H:%M  |  %d/%m/%Y"))
-        except Exception as e:
-            log_error("_status_tick", e)
-        self._status_after_id = self.after(30000, self._status_tick)
+
+                if self.rol_actual in ("admin", "supervisor") and hasattr(self, "_lbl_ped"):
+                    n_ped = result.get('n_ped', 0)
+                    n_victoria = result.get('n_victoria', 0)
+                    if n_victoria > 0:
+                        self._lbl_ped.configure(
+                            text=f"🛒 Pedidos: {n_ped} ({n_victoria} en Victoria)",
+                            text_color="#f39c12")
+                    elif n_ped > 0:
+                        self._lbl_ped.configure(
+                            text=f"🛒 Pedidos: {n_ped}",
+                            text_color=self.C_GOLD)
+                    else:
+                        self._lbl_ped.configure(text="🛒 Pedidos: —", text_color="#888")
+
+                if hasattr(self, "_lbl_tar"):
+                    n_pend = result.get('n_pend', 0)
+                    n_curso = result.get('n_curso', 0)
+                    if n_pend > 0:
+                        self._lbl_tar.configure(text=f"📌 {n_pend} pend. | {n_curso} en curso", text_color="#f1c40f")
+                    elif n_curso > 0:
+                        self._lbl_tar.configure(text=f"📌 {n_curso} en curso", text_color="#3498db")
+                    else:
+                        self._lbl_tar.configure(text="📌 Tareas: —", text_color="#888")
+
+                self._lbl_hora.configure(
+                    text=datetime.now().strftime("%H:%M  |  %d/%m/%Y"))
+            except Exception as e:
+                log_error("_status_tick_apply", e)
+            self._status_after_id = self.after(30000, self._status_tick)
+
+        def _run():
+            result = _fetch()
+            try:
+                self.after(0, lambda: _apply(result))
+            except Exception:
+                pass
+
+        threading.Thread(target=_run, daemon=True).start()
 
     def _notificar_cambio_turno(self, turno_nuevo, n_seg, n_urgentes):
         """Popup de alerta al detectar cambio de turno con seguimientos activos."""
@@ -3139,128 +3164,165 @@ class AppControl(ctk.CTk):
 
     def _refrescar_repetidoras(self):
         """Detecta y muestra máquinas con 3+ FS en los últimos 30 días."""
-        try:
-            conn = get_db_connection(); c = conn.cursor()
-            c.execute("""
-                SELECT uid, COUNT(*) as n_fs, MAX(fecha_entrada) as ultima
-                FROM fuera_servicio
-                WHERE fecha_entrada_iso >= (CURRENT_DATE - INTERVAL '30 days')::text
-                GROUP BY uid
-                HAVING COUNT(*) >= 3
-                ORDER BY COUNT(*) DESC
-                LIMIT 10
-            """)
-            repetidoras = c.fetchall()
-            conn.close()
+        def _fetch():
+            try:
+                conn = get_db_connection(); c = conn.cursor()
+                c.execute("""
+                    SELECT uid, COUNT(*) as n_fs, MAX(fecha_entrada) as ultima
+                    FROM fuera_servicio
+                    WHERE fecha_entrada_iso >= (CURRENT_DATE - INTERVAL '30 days')::text
+                    GROUP BY uid
+                    HAVING COUNT(*) >= 3
+                    ORDER BY COUNT(*) DESC
+                    LIMIT 10
+                """)
+                repetidoras = c.fetchall()
+                conn.close()
+                return repetidoras
+            except Exception as e:
+                log_error("_refrescar_repetidoras_fetch", e)
+                return []
 
-            for w in self._dash_frm_rep.winfo_children():
-                w.destroy()
+        def _apply(repetidoras):
+            try:
+                for w in self._dash_frm_rep.winfo_children():
+                    w.destroy()
 
-            if not repetidoras:
-                self._dash_frm_rep.pack_forget()
+                if not repetidoras:
+                    self._dash_frm_rep.pack_forget()
+                    try:
+                        self._panels["dashboard"].after(300000, self._refrescar_repetidoras)
+                    except Exception:
+                        pass
+                    return
+
+                self._dash_frm_rep.pack(fill="x", pady=(0,0))
+
+                f_hdr = ctk.CTkFrame(self._dash_frm_rep, fg_color="transparent")
+                f_hdr.pack(fill="x", padx=14, pady=(8,4))
+                ctk.CTkLabel(f_hdr,
+                             text=f"⚠  Máquinas repetidoras — últimos 30 días  ({len(repetidoras)} detectadas)",
+                             font=("Arial", 11, "bold"), text_color="#e74c3c").pack(side="left")
+                ctk.CTkLabel(f_hdr, text="3 o más FS en el período",
+                             font=("Arial", 9), text_color="#888").pack(side="left", padx=8)
+
+                f_lista = ctk.CTkFrame(self._dash_frm_rep, fg_color="transparent")
+                f_lista.pack(fill="x", padx=14, pady=(0,8))
+
+                for uid, n_fs, ultima in repetidoras:
+                    color_badge = "#e74c3c" if n_fs >= 5 else "#e67e22"
+                    f_chip = ctk.CTkFrame(f_lista, fg_color="#2e1a1a",
+                                          corner_radius=6, cursor="hand2")
+                    f_chip.pack(side="left", padx=4, pady=2)
+                    ctk.CTkLabel(f_chip, text=f" {uid} ",
+                                 font=("Arial", 11, "bold"),
+                                 text_color=self.C_GOLD).pack(side="left", padx=(8,2), pady=6)
+                    ctk.CTkLabel(f_chip, text=f" {n_fs} FS ",
+                                 font=("Arial", 10, "bold"),
+                                 fg_color=color_badge, text_color="white",
+                                 corner_radius=4).pack(side="left", padx=2, pady=4)
+                    ctk.CTkLabel(f_chip,
+                                 text=f" {ultima[:10] if ultima else ''} ",
+                                 font=("Arial", 9), text_color="#888").pack(
+                                     side="left", padx=(2,8), pady=6)
+                    for w in f_chip.winfo_children():
+                        w.bind("<Button-1>", lambda e, u=uid: self._ir_oraculo_uid(u))
+                    f_chip.bind("<Button-1>", lambda e, u=uid: self._ir_oraculo_uid(u))
+
+                ctk.CTkFrame(self._dash_frm_rep, height=1, fg_color="#3a1a1a").pack(fill="x")
+
+            except Exception as e:
+                log_error("_refrescar_repetidoras_apply", e)
+            try:
                 self._panels["dashboard"].after(300000, self._refrescar_repetidoras)
-                return
+            except Exception:
+                pass
 
-            self._dash_frm_rep.pack(fill="x", pady=(0,0))
+        def _run():
+            repetidoras = _fetch()
+            try:
+                self.after(0, lambda: _apply(repetidoras))
+            except Exception:
+                pass
 
-            f_hdr = ctk.CTkFrame(self._dash_frm_rep, fg_color="transparent")
-            f_hdr.pack(fill="x", padx=14, pady=(8,4))
-            ctk.CTkLabel(f_hdr,
-                         text=f"⚠  Máquinas repetidoras — últimos 30 días  ({len(repetidoras)} detectadas)",
-                         font=("Arial", 11, "bold"), text_color="#e74c3c").pack(side="left")
-            ctk.CTkLabel(f_hdr, text="3 o más FS en el período",
-                         font=("Arial", 9), text_color="#888").pack(side="left", padx=8)
-
-            f_lista = ctk.CTkFrame(self._dash_frm_rep, fg_color="transparent")
-            f_lista.pack(fill="x", padx=14, pady=(0,8))
-
-            for uid, n_fs, ultima in repetidoras:
-                color_badge = "#e74c3c" if n_fs >= 5 else "#e67e22"
-                f_chip = ctk.CTkFrame(f_lista, fg_color="#2e1a1a",
-                                      corner_radius=6, cursor="hand2")
-                f_chip.pack(side="left", padx=4, pady=2)
-                ctk.CTkLabel(f_chip, text=f" {uid} ",
-                             font=("Arial", 11, "bold"),
-                             text_color=self.C_GOLD).pack(side="left", padx=(8,2), pady=6)
-                ctk.CTkLabel(f_chip, text=f" {n_fs} FS ",
-                             font=("Arial", 10, "bold"),
-                             fg_color=color_badge, text_color="white",
-                             corner_radius=4).pack(side="left", padx=2, pady=4)
-                ctk.CTkLabel(f_chip,
-                             text=f" {ultima[:10] if ultima else ''} ",
-                             font=("Arial", 9), text_color="#888").pack(
-                                 side="left", padx=(2,8), pady=6)
-                for w in f_chip.winfo_children():
-                    w.bind("<Button-1>", lambda e, u=uid: self._ir_oraculo_uid(u))
-                f_chip.bind("<Button-1>", lambda e, u=uid: self._ir_oraculo_uid(u))
-
-            ctk.CTkFrame(self._dash_frm_rep, height=1, fg_color="#3a1a1a").pack(fill="x")
-
-        except Exception as e:
-            log_error("_refrescar_repetidoras", e)
-
-        self._panels["dashboard"].after(300000, self._refrescar_repetidoras)
+        threading.Thread(target=_run, daemon=True).start()
 
     def _refrescar_dash_estado(self):
         """Actualiza las tarjetas de estado del dashboard cada 30 segundos."""
-        try:
-            conn = get_db_connection(); c = conn.cursor()
-            c.execute("SELECT COUNT(*) FROM fuera_servicio WHERE estado='Activo'")
-            fs = c.fetchone()[0]
-            c.execute("SELECT COUNT(*) FROM maquinas_taller WHERE estado='Activo'")
-            taller = c.fetchone()[0]
-            hoy = datetime.now().strftime("%d/%m/%Y")
-            c.execute("SELECT COUNT(*) FROM informes WHERE fecha=?", (hoy,))
-            hoy_count = c.fetchone()[0]
-            conn.close()
-
-            total = len(self.lista_uids_maestro) if hasattr(self, 'lista_uids_maestro') else 0
-            en_srv = max(0, total - fs - taller)
-
-            # Colores dinámicos según estado
-            self._dash_lbl_fs.configure(
-                text=str(fs),
-                text_color="#e74c3c" if fs > 0 else "#27ae60")
-            self._dash_lbl_tall.configure(
-                text=str(taller),
-                text_color="#e67e22" if taller > 0 else "#888888")
-            self._dash_lbl_srv.configure(
-                text=str(en_srv) if total > 0 else "—",
-                text_color="#27ae60")
-            self._dash_lbl_hoy.configure(
-                text=str(hoy_count),
-                text_color="#3498db" if hoy_count > 0 else "#888888")
-
-            # Último backup
-            bkp_txt = "—"
+        def _fetch():
+            result = {}
             try:
-                backups = sorted([
-                    f for f in os.listdir(BACKUP_DIR)
-                    if f.startswith("control_slots_") and f.endswith(".db")
-                ], reverse=True)
-                if backups:
-                    # Extraer fecha del nombre control_slots_YYYY-MM-DD.db
-                    fecha_bkp = backups[0].replace("control_slots_", "").replace(".db", "")
-                    bkp_txt = fecha_bkp
+                conn = get_db_connection(); c = conn.cursor()
+                c.execute("SELECT COUNT(*) FROM fuera_servicio WHERE estado='Activo'")
+                result['fs'] = c.fetchone()[0]
+                c.execute("SELECT COUNT(*) FROM maquinas_taller WHERE estado='Activo'")
+                result['taller'] = c.fetchone()[0]
+                hoy = datetime.now().strftime("%d/%m/%Y")
+                ph = "%s" if _USAR_POSTGRES else "?"
+                c.execute(f"SELECT COUNT(*) FROM informes WHERE fecha={ph}", (hoy,))
+                result['hoy_count'] = c.fetchone()[0]
+                conn.close()
+            except Exception as e:
+                log_error("_refrescar_dash_estado_fetch", e)
+            return result
+
+        def _apply(result):
+            try:
+                fs = result.get('fs', 0)
+                taller = result.get('taller', 0)
+                hoy_count = result.get('hoy_count', 0)
+                total = len(self.lista_uids_maestro) if hasattr(self, 'lista_uids_maestro') else 0
+                en_srv = max(0, total - fs - taller)
+
+                self._dash_lbl_fs.configure(
+                    text=str(fs),
+                    text_color="#e74c3c" if fs > 0 else "#27ae60")
+                self._dash_lbl_tall.configure(
+                    text=str(taller),
+                    text_color="#e67e22" if taller > 0 else "#888888")
+                self._dash_lbl_srv.configure(
+                    text=str(en_srv) if total > 0 else "—",
+                    text_color="#27ae60")
+                self._dash_lbl_hoy.configure(
+                    text=str(hoy_count),
+                    text_color="#3498db" if hoy_count > 0 else "#888888")
+
+                bkp_txt = "—"
+                try:
+                    backups = sorted([
+                        f for f in os.listdir(BACKUP_DIR)
+                        if f.startswith("control_slots_") and f.endswith(".db")
+                    ], reverse=True)
+                    if backups:
+                        fecha_bkp = backups[0].replace("control_slots_", "").replace(".db", "")
+                        bkp_txt = fecha_bkp
+                except Exception:
+                    pass
+                self._dash_lbl_bkp.configure(text=bkp_txt, text_color="#888888")
+
+                t = datetime.now().hour * 60 + datetime.now().minute
+                if 360 <= t < 840:
+                    turno, tc = "Mañana", "#f1c40f"
+                elif 840 <= t < 1320:
+                    turno, tc = "Tarde", "#f97316"
+                else:
+                    turno, tc = "Noche", "#3b82f6"
+                self._dash_lbl_turno.configure(text=turno, text_color=tc)
+            except Exception as e:
+                log_error("_refrescar_dash_estado_apply", e)
+            try:
+                self._panels["dashboard"].after(30000, self._refrescar_dash_estado)
             except Exception:
                 pass
-            self._dash_lbl_bkp.configure(text=bkp_txt, text_color="#888888")
 
-            # Turno actual
-            t = datetime.now().hour * 60 + datetime.now().minute
-            if 360 <= t < 840:
-                turno, tc = "Mañana", "#f1c40f"
-            elif 840 <= t < 1320:
-                turno, tc = "Tarde", "#f97316"
-            else:
-                turno, tc = "Noche", "#3b82f6"
-            self._dash_lbl_turno.configure(text=turno, text_color=tc)
+        def _run():
+            result = _fetch()
+            try:
+                self.after(0, lambda: _apply(result))
+            except Exception:
+                pass
 
-        except Exception as e:
-            log_error("_refrescar_dash_estado", e)
-
-        # Volver a llamar en 30 segundos
-        self._panels["dashboard"].after(30000, self._refrescar_dash_estado)
+        threading.Thread(target=_run, daemon=True).start()
 
     def _on_busqueda_global(self, event=None):
         """Dispara la búsqueda global al escribir en el campo."""
@@ -17284,21 +17346,32 @@ if __name__ == "__main__":
 
         # Ping y control de timeout cada 60 segundos
         def _check_sesion():
-            try:
-                ping_sesion(usuario)
-                if app._timeout_minutos > 0:
-                    diff = (datetime.now() - app._ultimo_actividad).total_seconds() / 60
-                    if diff >= app._timeout_minutos:
-                        cerrar_sesion_db(usuario)
-                        messagebox.showwarning("Sesión expirada", f"La sesión cerró por {app._timeout_minutos} minutos de inactividad.")
-                        app.destroy()
-                        return
-            except:
-                pass
-            try:
-                app.after(60000, _check_sesion)
-            except:
-                pass
+            def _ping_en_hilo():
+                try:
+                    ping_sesion(usuario)
+                    if app._timeout_minutos > 0:
+                        diff = (datetime.now() - app._ultimo_actividad).total_seconds() / 60
+                        if diff >= app._timeout_minutos:
+                            cerrar_sesion_db(usuario)
+                            def _expirar():
+                                try:
+                                    messagebox.showwarning("Sesión expirada", f"La sesión cerró por {app._timeout_minutos} minutos de inactividad.")
+                                    app.destroy()
+                                except Exception:
+                                    pass
+                            try:
+                                app.after(0, _expirar)
+                            except Exception:
+                                pass
+                            return
+                except Exception:
+                    pass
+                try:
+                    app.after(60000, _check_sesion)
+                except Exception:
+                    pass
+
+            threading.Thread(target=_ping_en_hilo, daemon=True).start()
 
         # Resetear timer de inactividad en cualquier click o tecla
         def _reset_actividad(event=None):
